@@ -155,6 +155,40 @@ Example imports:
 from pulsar_db.ingest import ingest_one, ingest_pulsars
 ```
 
+## Testing
+
+The repository includes DB-backed pytest checks for:
+- random observation truth comparison: raw `*_profiles.txt` vs PostgreSQL/HDF5
+- random template truth comparison: source template CSV vs PostgreSQL/HDF5
+- DB integrity checks for dataset roles, links, and stored shapes
+
+Run tests from the project root with the project venv activated:
+
+```bash
+source .pulsar_db_venv/bin/activate
+pytest -q
+```
+
+To change how many random rows are checked:
+
+```bash
+source .pulsar_db_venv/bin/activate
+PULSAR_DB_TEST_SAMPLE_SIZE=5 pytest -q
+```
+
+Optional deterministic seed override:
+
+```bash
+source .pulsar_db_venv/bin/activate
+PULSAR_DB_TEST_RANDOM_SEED=20260326 pytest -q
+```
+
+These tests expect:
+- PostgreSQL to be running and reachable through `DATABASE_URL`
+- template source CSV files to be accessible
+- raw observation source files to be accessible
+- HDF5 container paths stored in the database to exist on disk
+
 ## PostgreSQL in Apptainer
 
 Below is a reproducible bootstrap flow for running PostgreSQL 16 in Apptainer/Singularity.

@@ -117,12 +117,97 @@ def _name_variants(name: str) -> set[str]:
     return variants
 
 
+def _ordered_name_variants(name: str) -> list[str]:
+    norm = _normalize_name(name)
+    if not norm:
+        return []
+
+    variants: list[str] = []
+
+    def _add(value: str) -> None:
+        if value and value not in variants:
+            variants.append(value)
+
+    _add(norm)
+
+    if norm.startswith("B") and len(norm) > 1:
+        _add(norm[1:])
+        _add(f"J{norm[1:]}")
+    elif norm.startswith("J") and len(norm) > 1:
+        _add(norm[1:])
+        _add(f"B{norm[1:]}")
+    elif norm[0].isdigit():
+        _add(f"B{norm}")
+        _add(f"J{norm}")
+
+    return variants
+
+
 def _is_name_allowed(name: str, allowed_names: Sequence[str]) -> bool:
     name_variants = _name_variants(name)
     for allowed in allowed_names:
         if name_variants.intersection(_name_variants(allowed)):
             return True
     return False
+
+
+def _find_existing_pulsar(conn, source_name_raw: str) -> tuple[int, str]:
+    variants = _ordered_name_variants(source_name_raw)
+    if not variants:
+        raise ValueError(f"Invalid pulsar source name: {source_name_raw!r}")
+
+    rows = conn.execute(
+        text(
+            """
+            SELECT
+                pulsar_id,
+                name,
+                psrj,
+                psrb
+            FROM pulsar
+            ORDER BY pulsar_id
+            """
+        ),
+    ).fetchall()
+
+    preferred_raw = variants[0][1:] if variants[0].startswith(("B", "J")) and len(variants[0]) > 1 else variants[0]
+    preferred_b = f"B{preferred_raw}"
+    preferred_j = f"J{preferred_raw}"
+    variant_set = set(variants)
+
+    matches: list[tuple[int, int, str]] = []
+    for row in rows:
+        row_variants = set()
+
+        for value in (row.name, row.psrj, row.psrb):
+            if isinstance(value, str) and value.strip():
+                row_variants.update(_name_variants(value))
+
+        if not row_variants.intersection(variant_set):
+            continue
+
+        score = 4
+        if _normalize_name(row.name) == preferred_b:
+            score = 0
+        elif _normalize_name(row.psrb) == preferred_b:
+            score = 1
+        elif _normalize_name(row.name) == preferred_raw:
+            score = 2
+        elif _normalize_name(row.psrj) == preferred_j:
+            score = 3
+
+        matches.append((score, int(row.pulsar_id), str(row.name)))
+
+    if not matches:
+        variants_str = ", ".join(variants)
+        raise LookupError(
+            f"Pulsar for template source {source_name_raw!r} was not found in DB. "
+            f"Tried variants: {variants_str}"
+        )
+
+    matches.sort()
+    _, pulsar_id, pulsar_name = matches[0]
+    return pulsar_id, pulsar_name
 
 
 def _prepare_atnf_cache(
@@ -626,6 +711,89 @@ def _ingest_template_with_connection(
     )
 
 
+def _ingest_template_existing_pulsar_with_connection(
+    conn,
+    template_path: Path,
+    template_root: Path,
+    container_root: Path,
+    overwrite_container: bool,
+) -> IngestTemplateResult:
+    parsed = load_template_csv(template_path)
+
+    source_name_raw = _extract_template_source_name(parsed=parsed)
+    pulsar_id, pulsar_name = _find_existing_pulsar(
+        conn=conn,
+        source_name_raw=source_name_raw,
+    )
+
+    if parsed.tay_ms is None:
+        raise ValueError(f"Template file {template_path} does not contain valid tay")
+
+    container_path = build_template_container_path(
+        container_root=container_root,
+        pulsar_name=pulsar_name,
+        kind=TEMPLATE_CONTAINER_KIND,
+        version=TEMPLATE_CONTAINER_VERSION,
+    )
+    container_row = build_template_container_row(
+        pulsar_id=pulsar_id,
+        container_path=container_path,
+        notes="template profiles container",
+    )
+    container_id, container_path = _upsert_container(conn, container_row)
+
+    dataset_key = build_template_dataset_key(
+        tay_ms=parsed.tay_ms,
+        template_kind=TEMPLATE_KIND,
+    )
+    dataset_row = build_template_dataset_row(
+        container_id=container_id,
+        dataset_key=dataset_key,
+        flux_profile=parsed.flux_profile,
+    )
+    dataset_id = _upsert_container_dataset(conn, dataset_row)
+
+    template_row = build_pulsar_template_row(
+        parsed=parsed,
+        pulsar_id=pulsar_id,
+        dataset_id=dataset_id,
+        template_kind=TEMPLATE_KIND,
+        is_default=True,
+        notes="imported from template csv",
+    )
+    template_id = _upsert_pulsar_template(conn, template_row)
+
+    write_info = None
+    try:
+        write_info = _write_hdf5_dataset(
+            container_path=container_path,
+            dataset_key=dataset_key,
+            array=parsed.flux_profile,
+            overwrite=overwrite_container,
+        )
+    except Exception:
+        if write_info is not None and not write_info["existed_before"]:
+            _delete_hdf5_dataset_if_exists(container_path, dataset_key)
+        raise
+
+    raw_relative_path = _extract_relative_path(template_path, template_root).as_posix()
+
+    return IngestTemplateResult(
+        template_path=template_path,
+        template_root=template_root,
+        source_name_raw=source_name_raw,
+        pulsar_name=pulsar_name,
+        raw_relative_path=raw_relative_path,
+        container_id=container_id,
+        dataset_id=dataset_id,
+        template_id=template_id,
+        container_path=container_path,
+        dataset_key=dataset_key,
+        tay_ms=float(parsed.tay_ms),
+        n_bins=parsed.n_bins,
+    )
+
+
 def ingest_template_one(
     template_path: str | Path,
     template_root: str | Path | None = None,
@@ -654,6 +822,32 @@ def ingest_template_one(
                 container_root=container_root,
                 overwrite_container=overwrite_container,
                 atnf_cache=atnf_cache,
+            )
+    finally:
+        engine.dispose()
+
+    return result
+
+
+def ingest_template_one_existing_pulsar(
+    template_path: str | Path,
+    template_root: str | Path | None = None,
+    container_root: str | Path | None = None,
+    overwrite_container: bool = False,
+) -> IngestTemplateResult:
+    template_path = _expand_path(template_path)
+    template_root = _get_template_root(template_root)
+    container_root = _get_container_root(container_root)
+
+    engine = _make_engine()
+    try:
+        with engine.begin() as conn:
+            result = _ingest_template_existing_pulsar_with_connection(
+                conn=conn,
+                template_path=template_path,
+                template_root=template_root,
+                container_root=container_root,
+                overwrite_container=overwrite_container,
             )
     finally:
         engine.dispose()
@@ -733,6 +927,37 @@ def ingest_template_many(
     return results
 
 
+def ingest_template_many_existing_pulsars(
+    template_paths: Iterable[str | Path],
+    template_root: str | Path | None = None,
+    container_root: str | Path | None = None,
+    overwrite_container: bool = False,
+) -> list[IngestTemplateResult]:
+    template_root = _get_template_root(template_root)
+    container_root = _get_container_root(container_root)
+
+    resolved_paths = [_expand_path(path) for path in template_paths]
+
+    results: list[IngestTemplateResult] = []
+    engine = _make_engine()
+
+    try:
+        for path in resolved_paths:
+            with engine.begin() as conn:
+                result = _ingest_template_existing_pulsar_with_connection(
+                    conn=conn,
+                    template_path=path,
+                    template_root=template_root,
+                    container_root=container_root,
+                    overwrite_container=overwrite_container,
+                )
+            results.append(result)
+    finally:
+        engine.dispose()
+
+    return results
+
+
 def ingest_template_directory(
     template_root: str | Path | None = None,
     target_pulsars: Sequence[str] | None = None,
@@ -758,6 +983,32 @@ def ingest_template_directory(
         container_root=container_root,
         overwrite_container=overwrite_container,
         require_atnf=require_atnf,
+    )
+
+
+def ingest_template_directory_existing_pulsars(
+    template_root: str | Path | None = None,
+    target_pulsars: Sequence[str] | None = None,
+    container_root: str | Path | None = None,
+    recursive: bool = True,
+    overwrite_container: bool = False,
+) -> list[IngestTemplateResult]:
+    template_root = _get_template_root(template_root)
+
+    if target_pulsars is None:
+        files = iter_template_files(template_root=template_root, recursive=recursive)
+    else:
+        files = iter_template_files_for_pulsars(
+            template_root=template_root,
+            target_pulsars=target_pulsars,
+            recursive=recursive,
+        )
+
+    return ingest_template_many_existing_pulsars(
+        template_paths=files,
+        template_root=template_root,
+        container_root=container_root,
+        overwrite_container=overwrite_container,
     )
 
 
